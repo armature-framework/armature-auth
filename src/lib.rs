@@ -15,14 +15,7 @@
 //! ## Cargo Features
 //!
 //! - `default` - Core authentication (JWT, OAuth2, password hashing)
-//! - `saml` - SAML 2.0 support (requires openssl/xmlsec1 system libraries)
-//!
-//! ### SAML System Requirements
-//!
-//! The `saml` feature requires system libraries for XML signature verification:
-//! - **Ubuntu/Debian**: `apt-get install libxml2-dev libxmlsec1-dev`
-//! - **macOS**: `brew install libxmlsec1`
-//! - **Windows**: Not recommended (complex setup)
+//! - `saml` - SAML 2.0 support (pure Rust, no system libraries needed)
 //!
 //! ## Quick Start - Password Authentication
 //!

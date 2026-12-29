@@ -391,7 +391,7 @@ impl WebAuthnManager {
         username: &str,
         display_name: &str,
     ) -> Result<(CreationChallengeResponse, PasskeyRegistration), PasswordlessError> {
-        // webauthn-rs 0.5 uses a Uuid for the user handle.
+        // webauthn-rs uses a Uuid for the user handle.
         let user_unique_id = Uuid::from_slice(user_id)
             .map_err(|e| PasswordlessError::WebAuthn(format!("user_id must be 16 bytes: {e}")))?;
 
