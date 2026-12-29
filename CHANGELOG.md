@@ -9,6 +9,8 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
 ### Changed
 
 - **Breaking (`webauthn` feature):** requires `webauthn-rs` 0.6 (was 0.5), whose types `WebAuthnManager` takes and returns. Passkeys stored as JSON under 0.5 still load. 0.6 no longer needs OpenSSL, and it does not verify P-521 keys.
