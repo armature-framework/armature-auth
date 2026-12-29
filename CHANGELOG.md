@@ -9,6 +9,11 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (`webauthn` feature):** requires `webauthn-rs` 0.6 (was 0.5), whose types `WebAuthnManager` takes and returns. Passkeys stored as JSON under 0.5 still load. 0.6 no longer needs OpenSSL, and it does not verify P-521 keys.
+- Requires `jsonwebtoken` 12, `qrcode` 0.15 and `quick-xml` 0.43.
+
 ## [0.7.0] - 2026-12-04
 
 ### Changed
