@@ -37,9 +37,9 @@ jsonwebtoken = { version = "12.0", default-features = false, features = ["use_pe
 url = "2.5"
 tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
-# SAML support (optional - requires openssl/xmlsec for XML signature verification)
-# Enable with `saml` feature. Note: This requires system libraries (libxml2, xmlsec1)
-samael = { version = "0.0.22", optional = true }
+# SAML support (optional, `saml` feature). Pure Rust, no system libraries.
+# samael's `sha1` feature (legacy SHA-1 signatures) and `idp` side are left out.
+samael = { version = "0.1", default-features = false, features = ["sp", "cert-builder"], optional = true }
 
 # 2FA support
 totp-lite = { version = "2.0", optional = true }
@@ -52,10 +52,6 @@ webauthn-rs = { version = "0.6", optional = true }
 
 # Common utilities
 time = { version = "0.3.47", features = ["parsing"] }
-# Only for converting samael's chrono-typed SAML timestamps to `time` (saml feature).
-chrono = { version = "0.4", optional = true }
-flate2 = { version = "1.1.10", optional = true }  # Used by SAML
-quick-xml = { version = "0.43", features = ["serialize"], optional = true }  # Used by SAML
 dashmap = "6.2"
 uuid = { version = "1.26", features = ["v4"] }
 sha2 = "0.11"
@@ -65,10 +61,8 @@ hex = "0.4"
 
 [features]
 default = []
-# SAML support - requires openssl and xmlsec1 system libraries
-# On Ubuntu/Debian: apt-get install libxml2-dev libxmlsec1-dev
-# On macOS: brew install libxmlsec1
-saml = ["dep:samael", "dep:chrono", "dep:flate2", "dep:quick-xml"]
+# SAML support
+saml = ["dep:samael"]
 # Two-factor authentication support
 two-factor = ["dep:totp-lite", "dep:data-encoding", "dep:qrcode", "dep:urlencoding"]
 # WebAuthn passwordless authentication
@@ -84,6 +78,8 @@ cargo-husky = { version = "1.5", default-features = false, features = ["user-hoo
 armature-testkit = { git = "https://github.com/armature-framework/armature-testkit", branch = "develop" }
 tokio-test = "0.4"
 time = { version = "0.3.47", features = ["macros"] }
+# The SAML tests mint IdP responses.
+samael = { version = "0.1", default-features = false, features = ["idp"] }
 # Note: SAML tests require the `saml` feature to be enabled
 # Run with: cargo test --features saml
 
