@@ -12,7 +12,15 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 ### Changed
 
 - **Breaking (`webauthn` feature):** requires `webauthn-rs` 0.6 (was 0.5), whose types `WebAuthnManager` takes and returns. Passkeys stored as JSON under 0.5 still load. 0.6 no longer needs OpenSSL, and it does not verify P-521 keys.
-- Requires `jsonwebtoken` 12, `qrcode` 0.15 and `quick-xml` 0.43.
+- Requires `jsonwebtoken` 12 and `qrcode` 0.15.
+- **Breaking (`saml` feature):** requires `samael` 0.1 (was 0.0.22), which is pure Rust: libxml2, xmlsec1 and OpenSSL are no longer needed to build or run. No type or signature in this crate's API changes, but validation is stricter:
+  - Signatures made with SHA-1, with RSA keys under 2048 bits, or with a canonicalization other than exclusive C14N are refused; there was no such limit before. An IdP that still signs with SHA-1 must be switched to SHA-256.
+  - `validate_response` always matches `InResponseTo` against the given request ID, also with `allow_idp_initiated` on, where it was not checked before. `validate_unsolicited_response` accepts only a response that carries no `InResponseTo`.
+  - An assertion must have `Conditions` with an `AudienceRestriction`, every such restriction must name this SP, and unknown conditions are refused. It must have an `AuthnStatement`, and its bearer `SubjectConfirmationData` must not have a `NotBefore`. Issue times over 180 s in the future are refused, as are attributes without a `Name` and blank `NameID`s.
+  - IdP metadata past its `validUntil` is not used, neither for sending requests nor for validating responses. A signing key without a `use` attribute is now accepted next to keys marked `use="signing"`, as the SAML metadata specification says; before, it was only used when no key was marked.
+  - `SamlServiceProvider::new` fails when the ACS URL is not an `http(s)` URL without a fragment, and when IdP metadata is over 4 MiB. Responses over 4 MiB are refused. `create_auth_request` fails when the SP certificate does not belong to the private key, or when the IdP's sign-on URL is not `http(s)`.
+  - With `allow_unsigned_assertions` (off by default) the signature is still not checked, and all the other rules above apply. The response must now also have an `Issuer` and a `Destination`.
+- (`saml`) Signed AuthnRequests use a SHA-256 digest (was SHA-1), and EC keys can sign them. An assertion's ID is remembered for replay protection until the latest time samael could still accept it, instead of the earliest `NotOnOrAfter`.
 
 ## [0.7.0] - 2026-12-04
 

@@ -130,9 +130,13 @@ impl AssertionReplayCache for InMemoryReplayCache {
 /// `NotOnOrAfter`, covering clock skew tolerated by validation.
 const REPLAY_SKEW: time::Duration = time::Duration::minutes(5);
 
-/// Upper bound on how long an assertion ID is remembered (and the fallback
-/// when the assertion carries no `NotOnOrAfter`).
+/// Upper bound on how long an assertion ID is remembered. An assertion is
+/// refused [`MAX_ASSERTION_AGE`] after it was issued, however late its
+/// `NotOnOrAfter` is, so this never lets a replay through.
 const REPLAY_MAX_TTL: time::Duration = time::Duration::hours(24);
+
+/// How old an assertion's `IssueInstant` may be when it is presented.
+const MAX_ASSERTION_AGE: time::Duration = time::Duration::seconds(90);
 
 /// SAML authentication request
 #[derive(Debug, Clone)]
@@ -208,7 +212,11 @@ pub struct SamlConfig {
     /// Contact information
     pub contact_person: Option<ContactInfo>,
 
-    /// Allow unsigned assertions (not recommended for production)
+    /// Allow unsigned assertions (not recommended for production).
+    ///
+    /// When set, no IdP signature is checked at all, so **anyone** can log in
+    /// as anyone. Issuer, audience, validity window, recipient and
+    /// `InResponseTo` are still enforced.
     pub allow_unsigned_assertions: bool,
 
     /// Accept responses that do not correspond to an AuthnRequest this SP
@@ -326,19 +334,34 @@ impl SamlConfig {
 pub struct SamlServiceProvider {
     name: String,
     config: SamlConfig,
+    /// This SP's entity ID, ACS URL and validation settings, checked once.
+    sp_config: samael::SpConfig,
     /// IdP metadata parsed exactly once at construction (for the `IdpMetadata::Xml`
-    /// case) instead of re-parsing on every auth-request / response-validation call.
-    /// `None` for `IdpMetadata::Url`, which is unsupported (fetching is unimplemented)
-    /// and errors per request. This descriptor is cloned — never mutated — per request;
-    /// the validate path's `allow_unsigned_assertions` branch clears `key_descriptors`
-    /// on its own fresh clone so the shared cached copy stays intact.
-    idp_entity: Option<samael::metadata::EntityDescriptor>,
+    /// case) instead of re-parsing on every auth request. `None` for
+    /// `IdpMetadata::Url`, which is unsupported (fetching is unimplemented) and
+    /// errors per request.
+    idp_entity: Option<samael::EntityDescriptor>,
+    /// Validates responses against the IdP metadata, or says why it can't (for
+    /// example when the metadata carries no signing certificate). Kept as a
+    /// value so that such metadata still builds a provider that can send
+    /// AuthnRequests, and every response is refused.
+    response_validator: std::result::Result<ResponseValidator, String>,
     /// Consumed assertion IDs (replay protection).
     replay_cache: Arc<dyn AssertionReplayCache>,
 }
 
+/// The IdP-bound samael service provider that validates responses.
+struct ResponseValidator {
+    sp: samael::ServiceProvider,
+    /// Present only with [`SamlConfig::allow_unsigned_assertions`]; see
+    /// [`sign_unverified_response`].
+    unverified_signer: Option<samael::SigningCredentials>,
+}
+
 impl SamlServiceProvider {
     /// Create a new SAML service provider
+    ///
+    /// The ACS URL must be an `http://` or `https://` URL without a fragment.
     pub fn new(name: String, config: SamlConfig) -> Result<Self> {
         // Validate configuration
         if config.entity_id.is_empty() {
@@ -353,25 +376,40 @@ impl SamlServiceProvider {
             ));
         }
 
+        let sp_config =
+            samael::ServiceProvider::builder(config.entity_id.clone(), config.acs_url.clone())
+                // samael adds its 180 s clock skew to this delay. The assertion's
+                // own, tighter age limit is MAX_ASSERTION_AGE.
+                .max_issue_delay(samael::SignedDuration::ZERO)
+                .build_config()
+                .map_err(|e| {
+                    AuthError::SamlValidation(format!("Failed to build SAML service provider: {e}"))
+                })?;
+
         // Parse the IdP metadata XML once here. The signing certificate and SSO
-        // endpoint(s) used per request come from this descriptor; parsing it once
-        // avoids repeating the parse (and ServiceProvider rebuild) on every call.
+        // endpoint(s) used per request come from this descriptor.
         // `IdpMetadata::Url` is unsupported, so it stays `None` and the per-request
-        // paths return the same explicit "URL not implemented" error as before.
+        // paths return an explicit "URL not implemented" error.
         let idp_entity = match &config.idp_metadata {
-            IdpMetadata::Xml(xml) => Some(
-                xml.parse::<samael::metadata::EntityDescriptor>()
-                    .map_err(|e| {
-                        AuthError::SamlValidation(format!("Failed to parse IdP metadata XML: {e}"))
-                    })?,
-            ),
+            IdpMetadata::Xml(xml) => {
+                Some(samael::EntityDescriptor::from_xml(xml).map_err(|e| {
+                    AuthError::SamlValidation(format!("Failed to parse IdP metadata XML: {e}"))
+                })?)
+            }
             IdpMetadata::Url(_) => None,
         };
+        let response_validator = ResponseValidator::new(
+            &sp_config,
+            idp_entity.as_ref(),
+            config.allow_unsigned_assertions,
+        );
 
         Ok(Self {
             name,
             config,
+            sp_config,
             idp_entity,
+            response_validator,
             replay_cache: Arc::new(InMemoryReplayCache::new()),
         })
     }
@@ -408,10 +446,10 @@ impl SamlServiceProvider {
     /// Record the assertion in the replay cache, rejecting a second use.
     async fn record_assertion(
         &self,
-        (assertion, expires_at): (SamlAssertion, OffsetDateTime),
+        (assertion, replay_until): (SamlAssertion, OffsetDateTime),
     ) -> Result<SamlAssertion> {
         let now = OffsetDateTime::now_utc();
-        let remember_until = expires_at
+        let remember_until = replay_until
             .saturating_add(REPLAY_SKEW)
             .min(now + REPLAY_MAX_TTL);
         if self
@@ -564,15 +602,11 @@ impl SamlProvider for SamlServiceProvider {
 #[cfg(feature = "saml")]
 impl SamlServiceProvider {
     fn create_auth_request_from_metadata(&self) -> Result<SamlAuthRequest> {
-        use samael::crypto::{Crypto, CryptoProvider};
-        use samael::metadata::{HTTP_POST_BINDING, HTTP_REDIRECT_BINDING};
-        use samael::service_provider::ServiceProviderBuilder;
-        use samael::traits::ToXml;
+        use samael::{AuthnRequestSignExt, Binding, ToXml};
 
         // 1. Use the IdP metadata parsed once at construction. The SingleSignOnService
-        //    endpoint(s) used below live in this descriptor. Clone the cached copy so we
-        //    never hand a mutably-owned shared descriptor to the builder.
-        let idp_metadata = self.idp_entity.clone().ok_or_else(|| {
+        //    endpoint(s) used below live in this descriptor.
+        let idp_metadata = self.idp_entity.as_ref().ok_or_else(|| {
             AuthError::SamlValidation(
                 "IdP metadata must be provided as XML to generate an AuthnRequest; \
                  URL-based metadata fetching is not implemented here"
@@ -580,63 +614,41 @@ impl SamlServiceProvider {
             )
         })?;
 
-        let sp = ServiceProviderBuilder::default()
-            .entity_id(Some(self.config.entity_id.clone()))
-            .acs_url(Some(self.config.acs_url.clone()))
-            .idp_metadata(idp_metadata)
-            .allow_idp_initiated(true)
-            .build()
-            .map_err(|e| {
-                AuthError::SamlValidation(format!("Failed to build SAML service provider: {e}"))
-            })?;
-
         // 2. Resolve the real IdP SSO endpoint from metadata (prefer HTTP-Redirect, the
         //    conventional binding for sending an AuthnRequest, falling back to HTTP-POST).
-        let idp_sso_url = sp
-            .sso_binding_location(HTTP_REDIRECT_BINDING)
-            .or_else(|| sp.sso_binding_location(HTTP_POST_BINDING))
+        let now = samael::Timestamp::now();
+        let idp_sso_url = idp_metadata
+            .sso_binding_location_at(Binding::HttpRedirect, now)
+            .or_else(|| idp_metadata.sso_binding_location_at(Binding::HttpPost, now))
             .ok_or_else(|| {
                 AuthError::SamlValidation(
-                    "IdP metadata does not contain a SingleSignOnService endpoint".to_string(),
+                    "IdP metadata does not contain an unexpired SingleSignOnService endpoint"
+                        .to_string(),
                 )
             })?;
 
         // 3. Build the AuthnRequest (issuer = entity_id, ACS = acs_url) addressed to the
         //    resolved IdP endpoint.
-        let mut authn_request = sp.make_authentication_request(&idp_sso_url).map_err(|e| {
-            AuthError::SamlValidation(format!("Failed to build SAML AuthnRequest: {e}"))
-        })?;
+        let authn_request = self
+            .sp_config
+            .make_authn_request(idp_sso_url)
+            .map_err(|e| {
+                AuthError::SamlValidation(format!("Failed to build SAML AuthnRequest: {e}"))
+            })?;
 
-        // Captured before serialization: the IdP echoes this back as
-        // `InResponseTo`, and the caller needs it to correlate the response.
-        let request_id = authn_request.id.clone();
-
-        // 4. Sign the AuthnRequest when SP credentials are configured. `sp_private_key` and
-        //    `sp_certificate` are otherwise-unused config knobs without this. Signing
-        //    requires an enveloped `<ds:Signature>` template (referencing the request's own
-        //    ID and carrying the SP certificate) to be present before serialization; xmlsec
-        //    fills in the digest/signature values over that template.
+        // 4. Sign the AuthnRequest (enveloped `<ds:Signature>` carrying the SP certificate)
+        //    when SP credentials are configured. `sp_private_key` and `sp_certificate` are
+        //    otherwise-unused config knobs without this.
         let request_xml = if let (Some(cert_pem), Some(private_key_pem)) =
             (&self.config.sp_certificate, &self.config.sp_private_key)
         {
-            use samael::crypto::CertificateDer;
-            use samael::signature::Signature;
-
-            let cert_der: CertificateDer = pem_to_der(cert_pem)?.into();
-            let private_key_der = pem_to_der(private_key_pem)?;
-
-            authn_request.signature = Some(Signature::template(&authn_request.id, &cert_der));
-
-            let unsigned_xml = authn_request.to_string().map_err(|e| {
-                AuthError::SamlValidation(format!("Failed to serialize SAML AuthnRequest: {e:?}"))
-            })?;
-
-            Crypto::sign_xml(&unsigned_xml, &private_key_der).map_err(|e| {
+            let credentials = sp_signing_credentials(cert_pem, private_key_pem)?;
+            authn_request.to_signed_xml(&credentials).map_err(|e| {
                 AuthError::SamlValidation(format!("Failed to sign SAML AuthnRequest: {e}"))
             })?
         } else {
-            authn_request.to_string().map_err(|e| {
-                AuthError::SamlValidation(format!("Failed to serialize SAML AuthnRequest: {e:?}"))
+            authn_request.to_xml().map_err(|e| {
+                AuthError::SamlValidation(format!("Failed to serialize SAML AuthnRequest: {e}"))
             })?
         };
 
@@ -644,27 +656,53 @@ impl SamlServiceProvider {
 
         Ok(SamlAuthRequest {
             saml_request: encoded,
-            request_id,
+            // The IdP echoes this back as `InResponseTo`, and the caller needs it to
+            // correlate the response.
+            request_id: authn_request.id,
             relay_state: Some(self.generate_relay_state()),
-            redirect_url: idp_sso_url,
+            redirect_url: idp_sso_url.to_string(),
         })
     }
 }
 
-/// Decode a PEM-encoded key/certificate body into raw DER bytes, ignoring the
-/// `-----BEGIN ...-----` / `-----END ...-----` header and footer lines. Used for SP
-/// AuthnRequest signing, where samael's `Crypto::sign_xml` expects DER key bytes.
+/// Load the SP certificate and private key used to sign AuthnRequests.
+///
+/// Fails when either PEM is malformed or the certificate is not for this key.
 #[cfg(feature = "saml")]
-fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
-    general_purpose::STANDARD
-        .decode(pem_body(pem))
-        .map_err(|e| AuthError::SamlValidation(format!("Failed to decode PEM data: {e}")))
+fn sp_signing_credentials(
+    cert_pem: &str,
+    private_key_pem: &str,
+) -> Result<samael::SigningCredentials> {
+    let certificate =
+        samael::Certificate::from_pem(normalize_pem(cert_pem).as_bytes()).map_err(|e| {
+            AuthError::SamlValidation(format!("Failed to load the SP certificate: {e}"))
+        })?;
+    let private_key = samael::PrivateKey::from_pem(normalize_pem(private_key_pem).as_bytes())
+        .map_err(|e| {
+            AuthError::SamlValidation(format!("Failed to load the SP private key: {e}"))
+        })?;
+    samael::SigningCredentials::new(private_key, certificate).map_err(|e| {
+        AuthError::SamlValidation(format!(
+            "SP certificate and private key cannot be used together: {e}"
+        ))
+    })
+}
+
+/// Drop indentation and blank lines, which samael's PEM parser refuses but a
+/// PEM pasted into a configuration file often has.
+#[cfg(feature = "saml")]
+fn normalize_pem(pem: &str) -> String {
+    pem.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Extract the base64 body of a PEM block, dropping the `-----BEGIN ...-----` /
-/// `-----END ...-----` header and footer lines and any surrounding whitespace. Used both
-/// to feed `pem_to_der` (for AuthnRequest signing) and to embed the SP certificate's
-/// base64 DER directly into an `<X509Certificate>` element in the SP metadata.
+/// `-----END ...-----` header and footer lines and any surrounding whitespace. Used to
+/// embed the SP certificate's base64 DER directly into an `<X509Certificate>` element in
+/// the SP metadata.
 #[cfg(feature = "saml")]
 fn pem_body(pem: &str) -> String {
     let mut body = String::new();
@@ -678,93 +716,177 @@ fn pem_body(pem: &str) -> String {
     body
 }
 
+#[cfg(feature = "saml")]
+impl ResponseValidator {
+    /// Bind the SP to the IdP metadata, whose signing certificate(s) every response
+    /// must be signed with.
+    ///
+    /// Fails closed: metadata with no usable signing certificate gives an `Err`, which
+    /// is returned for every response, unless `allow_unsigned_assertions` is set.
+    fn new(
+        sp_config: &samael::SpConfig,
+        idp_entity: Option<&samael::EntityDescriptor>,
+        allow_unsigned_assertions: bool,
+    ) -> std::result::Result<Self, String> {
+        use samael::key_info::{KeyInfo, X509Data};
+        use samael::metadata::KeyDescriptor;
+        use samael::{CertificateParams, ConfigError, KeySpec, SigningCredentials};
+
+        let mut idp_metadata = idp_entity.cloned().ok_or_else(|| {
+            "IdP metadata must be provided as XML for response validation; \
+             URL-based metadata fetching is not implemented here"
+                .to_string()
+        })?;
+
+        // When unsigned assertions are explicitly allowed, trust a throwaway key of our
+        // own in place of the IdP's: see `sign_unverified_response`.
+        let unverified_signer = if allow_unsigned_assertions {
+            let signer = SigningCredentials::generate_self_signed(
+                KeySpec::EcP256,
+                &CertificateParams::new("armature-auth unverified SAML", 3650),
+            )
+            .map_err(|e| format!("Failed to prepare unsigned SAML validation: {e}"))?;
+            let key_descriptor = KeyDescriptor {
+                key_use: Some("signing".to_string()),
+                key_info: KeyInfo {
+                    id: None,
+                    x509_data: vec![X509Data {
+                        certificates: vec![signer.certificate().to_base64()],
+                    }],
+                },
+                encryption_methods: Vec::new(),
+            };
+            for descriptor in &mut idp_metadata.idp_sso_descriptors {
+                descriptor.key_descriptors = vec![key_descriptor.clone()];
+            }
+            Some(signer)
+        } else {
+            None
+        };
+
+        let sp = sp_config.with_idp(idp_metadata).map_err(|e| match e {
+            ConfigError::MissingIdpSigningCertificates => {
+                "IdP metadata contains no signing certificate; refusing to validate a \
+                 SAML response without signature verification"
+                    .to_string()
+            }
+            e => format!("Failed to use the IdP metadata for response validation: {e}"),
+        })?;
+
+        Ok(Self {
+            sp,
+            unverified_signer,
+        })
+    }
+}
+
+/// Re-sign a response whose signature is deliberately not checked.
+///
+/// Only for [`SamlConfig::allow_unsigned_assertions`]. samael validates conditions
+/// (issuer, audience, validity window, recipient, `InResponseTo`) only as part of
+/// validating a signed response, and has no mode that skips the signature. So the
+/// content is signed with a throwaway key that only this provider instance knows and
+/// trusts, and then takes the same path as every other response, rather than a second,
+/// hand-written copy of those checks.
+#[cfg(feature = "saml")]
+fn sign_unverified_response(
+    saml_response: &str,
+    signer: &samael::SigningCredentials,
+) -> Result<String> {
+    use samael::{Response, SignaturePolicy, ToXml, signature::Signature};
+
+    let invalid = |e: String| AuthError::SamlValidation(format!("Invalid SAML response: {e}"));
+
+    let encoded: String = saml_response.split_ascii_whitespace().collect();
+    let bytes = general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| invalid(e.to_string()))?;
+    let xml = String::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?;
+    let mut response = Response::from_xml(&xml).map_err(|e| invalid(e.to_string()))?;
+
+    // Whatever signatures it carries are not looked at in this mode.
+    if let Some(assertion) = response.assertion.as_mut() {
+        assertion.signature = None;
+    }
+    let algorithm = signer.default_signature_algorithm();
+    response.signature = Some(Signature::template_with_encoded_cert(
+        &response.id,
+        signer.certificate_mime_base64().to_string(),
+        algorithm,
+        algorithm.digest(),
+    ));
+
+    let template = response.to_xml().map_err(|e| invalid(e.to_string()))?;
+    samael::sign_xml(&template, signer.private_key(), &SignaturePolicy::default())
+        .map_err(|e| invalid(e.to_string()))
+}
+
 /// Real SAML response verification (enveloped XML signature + SAML conditions).
 ///
 /// This is the security-critical path: it parses the base64 SAML Response, verifies
 /// the enveloped XML digital signature against the IdP signing certificate taken from
 /// the configured IdP metadata, and enforces the SAML conditions (issuer, audience,
-/// `NotBefore`/`NotOnOrAfter`, subject confirmation) via samael before returning any
-/// assertion data. Any failure results in an `Err` — an assertion is never trusted
-/// without a verified signature unless `allow_unsigned_assertions` is explicitly set.
+/// `NotBefore`/`NotOnOrAfter`, subject confirmation, `InResponseTo`) via samael before
+/// returning any assertion data. Any failure results in an `Err` — an assertion is never
+/// trusted without a verified signature unless `allow_unsigned_assertions` is explicitly
+/// set.
+///
+/// samael's default signature policy applies: SHA-256 or stronger, RSA keys of at least
+/// 2048 bits, exclusive canonicalization.
 #[cfg(feature = "saml")]
 impl SamlServiceProvider {
-    /// Returns the assertion and the instant it stops being valid (the
-    /// earliest `NotOnOrAfter` across Conditions and SubjectConfirmationData,
-    /// or now + [`REPLAY_MAX_TTL`] if none is present).
+    /// Returns the assertion and the instant until which its ID must be remembered to
+    /// catch a replay (past every `NotOnOrAfter` it could still be accepted under).
+    ///
+    /// `expected_request_id` is the AuthnRequest the response must answer; `None`
+    /// accepts only an unsolicited response, one that names no request at all.
     fn validate_response_verified(
         &self,
         saml_response: &str,
         expected_request_id: Option<&str>,
     ) -> Result<(SamlAssertion, OffsetDateTime)> {
-        use samael::service_provider::ServiceProviderBuilder;
+        use samael::ExpectedRequest;
 
-        // 1. Use the IdP metadata parsed once at construction. The signing certificate(s)
-        //    used to verify the response signature live in this descriptor. Clone the
-        //    cached copy: the `allow_unsigned_assertions` branch below mutates it (clears
-        //    key_descriptors), so each call needs its own copy and must never mutate the
-        //    shared cached descriptor. The cloned cert bytes are identical to what the
-        //    previous per-call re-parse produced, so verification behavior is unchanged.
-        let mut idp_metadata = self.idp_entity.clone().ok_or_else(|| {
-            AuthError::SamlValidation(
-                "IdP metadata must be provided as XML for response validation; \
-                 URL-based metadata fetching is not implemented here"
-                    .to_string(),
-            )
-        })?;
+        // 1. Fail closed: with no IdP signing certificate to check against, this is an
+        //    error rather than a skipped signature check.
+        let validator = self
+            .response_validator
+            .as_ref()
+            .map_err(|e| AuthError::SamlValidation(e.clone()))?;
 
-        // When unsigned assertions are explicitly allowed, strip the IdP signing
-        // certificates so samael skips signature verification. Conditions (issuer,
-        // audience, expiry, subject confirmation) are still fully enforced below.
-        if self.config.allow_unsigned_assertions
-            && let Some(descriptors) = idp_metadata.idp_sso_descriptors.as_mut()
-        {
-            for descriptor in descriptors {
-                descriptor.key_descriptors.clear();
-            }
-        }
-
-        let sp = ServiceProviderBuilder::default()
-            .entity_id(Some(self.config.entity_id.clone()))
-            .acs_url(Some(self.config.acs_url.clone()))
-            .idp_metadata(idp_metadata)
-            // Unsolicited responses are accepted only where the deployment says
-            // it uses IdP-initiated SSO. Left on unconditionally, `InResponseTo`
-            // is never correlated and a response minted for another login is
-            // indistinguishable from the one this browser asked for.
-            .allow_idp_initiated(self.config.allow_idp_initiated)
-            .build()
-            .map_err(|e| {
-                AuthError::SamlValidation(format!("Failed to build SAML service provider: {e}"))
-            })?;
-
-        // 2. Fail closed: if signatures are required (the default) but the IdP metadata
-        //    carries no signing certificate, refuse rather than silently skipping the
-        //    signature check (which samael would do when no certs are present).
-        if !self.config.allow_unsigned_assertions {
-            let signing_certs = sp.idp_signing_certs().map_err(|e| {
-                AuthError::SamlValidation(format!("Failed to read IdP signing certificates: {e}"))
-            })?;
-            if signing_certs.is_none() {
-                return Err(AuthError::SamlValidation(
-                    "IdP metadata contains no signing certificate; refusing to validate a \
-                     SAML response without signature verification"
-                        .to_string(),
-                ));
-            }
-        }
+        // 2. A response to a login this SP started must answer that very AuthnRequest,
+        //    also where the deployment allows IdP-initiated SSO: otherwise a response
+        //    minted for another login is indistinguishable from the one this browser
+        //    asked for.
+        let expected = match expected_request_id {
+            Some(id) => ExpectedRequest::One(id),
+            None => ExpectedRequest::IdpInitiated,
+        };
 
         // 3. Verify the enveloped XML signature and enforce SAML conditions. This is the
         //    single call that closes the SSO bypass: it rejects unsigned, tampered,
         //    expired, wrong-audience and wrong-issuer responses.
-        let expected_ids = expected_request_id.map(|id| [id]);
-        let possible_request_ids = expected_ids.as_ref().map(<[&str; 1]>::as_slice);
-        let assertion = sp
-            .parse_base64_response(saml_response, possible_request_ids)
-            .map_err(|e| {
-                AuthError::SamlValidation(format!(
-                    "SAML response signature/condition check failed: {e}"
-                ))
-            })?;
+        let assertion = match &validator.unverified_signer {
+            None => validator.sp.parse_post_response(saml_response, expected),
+            Some(signer) => validator
+                .sp
+                .parse_xml_response(&sign_unverified_response(saml_response, signer)?, expected),
+        }
+        .map_err(|e| {
+            AuthError::SamlValidation(format!(
+                "SAML response signature/condition check failed: {e}"
+            ))
+        })?;
+
+        // samael adds its clock skew to the age it accepts; hold the assertion itself to
+        // the tighter limit.
+        let issue_instant = from_samael_instant(assertion.issue_instant)?;
+        if issue_instant + MAX_ASSERTION_AGE < OffsetDateTime::now_utc() {
+            return Err(AuthError::SamlValidation(format!(
+                "SAML assertion is too old: it was issued at {}",
+                assertion.issue_instant
+            )));
+        }
 
         // 4. Extract attributes and enforce required attributes.
         let attributes = extract_saml_attributes(&assertion);
@@ -777,22 +899,14 @@ impl SamlServiceProvider {
         }
 
         // 5. Build the returned assertion from verified data (real NotOnOrAfter, not now()+1h).
-        let subject = assertion.subject.as_ref();
-        let name_id = subject
-            .and_then(|s| s.name_id.as_ref())
-            .map(|n| n.value.clone())
+        //    samael passes a blank NameID through; it identifies nobody.
+        let name_id = assertion
+            .subject_name_id()
+            .filter(|name_id| !name_id.trim().is_empty())
             .ok_or_else(|| {
                 AuthError::SamlValidation("SAML assertion is missing a NameID".to_string())
-            })?;
-        let name_id_format = subject
-            .and_then(|s| s.name_id.as_ref())
-            .and_then(|n| n.format.clone());
-
-        let session_index = assertion
-            .authn_statements
-            .as_ref()
-            .and_then(|statements| statements.first())
-            .and_then(|statement| statement.session_index.clone());
+            })?
+            .to_string();
 
         let not_on_or_after = assertion
             .conditions
@@ -807,71 +921,48 @@ impl SamlServiceProvider {
             ));
         }
 
-        let confirmation_expiries = subject
-            .and_then(|s| s.subject_confirmations.as_ref())
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c.subject_confirmation_data.as_ref())
-            .filter_map(|d| d.not_on_or_after)
-            .map(from_samael_instant)
-            .collect::<Result<Vec<_>>>()?;
-        let expires_at = not_on_or_after
-            .into_iter()
-            .chain(confirmation_expiries)
-            .min()
-            .unwrap_or_else(|| OffsetDateTime::now_utc() + REPLAY_MAX_TTL);
+        let replay_until = from_samael_instant(assertion.replay_until())?;
 
         Ok((
             SamlAssertion {
                 assertion_id: assertion.id.clone(),
                 name_id,
-                name_id_format,
-                session_index,
+                name_id_format: assertion.subject_name_id_format().map(str::to_string),
+                session_index: assertion.session_index().map(str::to_string),
                 attributes,
-                issue_instant: from_samael_instant(assertion.issue_instant)?,
+                issue_instant,
                 not_on_or_after,
             },
-            expires_at,
+            replay_until,
         ))
     }
 }
 
-/// Convert an instant from samael's `chrono`-typed API into `time`.
-///
-/// samael models SAML `xs:dateTime` values as `chrono::DateTime<Utc>`; this is
-/// the only place this crate touches `chrono`, which stays out of the public API.
+/// Convert an instant from samael's `jiff`-typed API into `time`, which keeps `jiff`
+/// out of the public API.
 #[cfg(feature = "saml")]
-fn from_samael_instant(at: chrono::DateTime<chrono::Utc>) -> Result<OffsetDateTime> {
-    // chrono represents a leap second as a sub-second value >= 1e9 ns; clamp it
-    // into the last nanosecond of the second, which `time` can represent.
-    let nanos = at.timestamp_subsec_nanos().min(999_999_999);
-    OffsetDateTime::from_unix_timestamp(at.timestamp())
-        .and_then(|t| t.replace_nanosecond(nanos))
+fn from_samael_instant(at: samael::Timestamp) -> Result<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(at.as_nanosecond())
         .map_err(|e| AuthError::SamlValidation(format!("SAML timestamp {at} is out of range: {e}")))
 }
 
 /// Collect SAML attributes from a verified assertion into a name -> values map.
+///
+/// An empty `<AttributeValue/>` counts as no value.
 #[cfg(feature = "saml")]
-fn extract_saml_attributes(assertion: &samael::schema::Assertion) -> HashMap<String, Vec<String>> {
+fn extract_saml_attributes(assertion: &samael::Assertion) -> HashMap<String, Vec<String>> {
     let mut attributes: HashMap<String, Vec<String>> = HashMap::new();
-    if let Some(statements) = &assertion.attribute_statements {
-        for statement in statements {
-            for attribute in &statement.attributes {
-                let Some(name) = attribute
-                    .name
-                    .clone()
-                    .or_else(|| attribute.friendly_name.clone())
-                else {
-                    continue;
-                };
-                let values = attribute
+    for attribute in assertion.attributes() {
+        attributes
+            .entry(attribute.name.clone())
+            .or_default()
+            .extend(
+                attribute
                     .values
                     .iter()
                     .filter_map(|v| v.value.clone())
-                    .collect::<Vec<_>>();
-                attributes.entry(name).or_default().extend(values);
-            }
-        }
+                    .filter(|v| !v.is_empty()),
+            );
     }
     attributes
 }
@@ -967,47 +1058,73 @@ mod tests {
 
 /// Security tests for real SAML signature + condition verification (closes SSO bypass).
 ///
-/// Fixtures are minted deterministically at runtime: a fresh RSA key/cert acts as the
-/// IdP, we build a SAML Response, set its validity windows, and sign it with that key.
+/// Fixtures are minted at runtime: a fresh RSA key/cert acts as the IdP, we build a SAML
+/// Response, set its validity windows, and sign it with that key.
 /// The matching certificate is embedded in the IdP metadata handed to the validator, so
 /// no brittle external fixtures are needed and every reject-case is exercised end to end.
 #[cfg(all(test, feature = "saml"))]
 mod saml_verification_tests {
     use super::*;
     use base64::engine::general_purpose;
-    use chrono::{Duration, Utc};
-    use samael::crypto::{Crypto, CryptoProvider};
-    use samael::idp::response_builder::{ResponseAttribute, build_response_template};
-    use samael::idp::sp_extractor::RequiredAttribute;
-    use samael::idp::{CertificateParams, IdentityProvider, KeyType, Rsa};
-    use samael::traits::ToXml;
+    use samael::idp::{IdentityProvider, ResponseAttribute, ResponseSigning};
+    use samael::{
+        AuthnResponseParams, CertificateParams, KeySpec, SignaturePolicy, SignedDuration,
+        SigningCredentials, Timestamp, ToXml, sign_xml,
+    };
+    use std::sync::LazyLock;
 
     const IDP_ENTITY_ID: &str = "https://idp.example.test/metadata";
     const SP_ENTITY_ID: &str = "https://sp.example.test/metadata";
     const ACS_URL: &str = "https://sp.example.test/saml/acs";
     const NAME_ID: &str = "user@example.test";
-    /// `InResponseTo` carried by every minted fixture response.
+    /// `InResponseTo` carried by every minted fixture response, unless it is unsolicited.
     const REQUEST_ID: &str = "_test_request_id";
+
+    /// The IdP's key and certificate. Shared by the tests of one run, because making an
+    /// RSA key is slow in an unoptimised build.
+    static IDP_CREDENTIALS: LazyLock<SigningCredentials> = LazyLock::new(new_idp_credentials);
+
+    fn new_idp_credentials() -> SigningCredentials {
+        SigningCredentials::generate_self_signed(
+            KeySpec::Rsa2048,
+            &CertificateParams::new(IDP_ENTITY_ID, 3650),
+        )
+        .expect("failed to mint IdP key and certificate")
+    }
 
     /// Options controlling how a fixture Response is minted.
     struct MintOptions {
         issuer: String,
         audience: String,
-        conditions_not_on_or_after: chrono::DateTime<Utc>,
-        subject_not_on_or_after: chrono::DateTime<Utc>,
+        name_id: String,
+        /// `None` mints an unsolicited (IdP-initiated) response.
+        in_response_to: Option<String>,
+        /// How long ago the response and its assertion were issued.
+        age: SignedDuration,
+        conditions_not_on_or_after: Timestamp,
+        subject_not_on_or_after: Timestamp,
         /// When false, produce a genuinely unsigned Response (no signature at all).
         sign: bool,
+        /// Which element the signature covers, when there is one.
+        signing: ResponseSigning,
+        /// The key that signs; the metadata always names [`IDP_CREDENTIALS`].
+        signer: SigningCredentials,
     }
 
     impl Default for MintOptions {
         fn default() -> Self {
-            let future = Utc::now() + Duration::hours(1);
+            let future = Timestamp::now() + SignedDuration::from_hours(1);
             Self {
                 issuer: IDP_ENTITY_ID.to_string(),
                 audience: SP_ENTITY_ID.to_string(),
+                name_id: NAME_ID.to_string(),
+                in_response_to: Some(REQUEST_ID.to_string()),
+                age: SignedDuration::ZERO,
                 conditions_not_on_or_after: future,
                 subject_not_on_or_after: future,
                 sign: true,
+                signing: ResponseSigning::Response,
+                signer: IDP_CREDENTIALS.clone(),
             }
         }
     }
@@ -1020,84 +1137,60 @@ mod saml_verification_tests {
     }
 
     fn mint(opts: MintOptions) -> Fixture {
-        let idp = IdentityProvider::generate_new(KeyType::Rsa(Rsa::Rsa2048))
-            .expect("failed to generate IdP key");
-        let cert = idp
-            .create_certificate(&CertificateParams {
-                common_name: IDP_ENTITY_ID,
-                issuer_name: IDP_ENTITY_ID,
-                days_until_expiration: 3650,
-            })
-            .expect("failed to mint IdP certificate");
-
-        let attrs = vec![
-            ResponseAttribute {
-                required_attribute: RequiredAttribute {
-                    name: "email".to_string(),
-                    format: Some("urn:oasis:names:tc:SAML:2.0:attrname-format:basic".to_string()),
-                },
-                value: NAME_ID,
-            },
-            ResponseAttribute {
-                required_attribute: RequiredAttribute {
-                    name: "role".to_string(),
-                    format: Some("urn:oasis:names:tc:SAML:2.0:attrname-format:basic".to_string()),
-                },
-                value: "admin",
-            },
+        const BASIC: &str = "urn:oasis:names:tc:SAML:2.0:attrname-format:basic";
+        let attrs = [
+            ResponseAttribute::new("email", NAME_ID).with_format(BASIC),
+            ResponseAttribute::new("role", "admin").with_format(BASIC),
         ];
+        let mut params = AuthnResponseParams::new(&opts.issuer, &opts.audience, ACS_URL, NAME_ID)
+            .attributes(&attrs)
+            .signing(opts.signing);
+        if let Some(request_id) = &opts.in_response_to {
+            params = params.in_response_to(request_id);
+        }
 
-        let mut response = build_response_template(
-            &cert,
-            NAME_ID,
-            &opts.audience,
-            &opts.issuer,
-            ACS_URL,
-            REQUEST_ID,
-            &attrs,
-        );
+        let mut response = IdentityProvider::new(opts.signer.clone())
+            .build_response_template_at(&params, Timestamp::now() - opts.age)
+            .expect("failed to build Response template");
 
         // Set the validity windows on the assertion before signing so that the signature
-        // covers them (the template leaves them empty, which SP validation rejects).
-        let not_before = Utc::now() - Duration::minutes(5);
-        if let Some(assertion) = response.assertion.as_mut() {
-            if let Some(conditions) = assertion.conditions.as_mut() {
-                conditions.not_before = Some(not_before);
-                conditions.not_on_or_after = Some(opts.conditions_not_on_or_after);
-            }
-            if let Some(confirmations) = assertion
-                .subject
+        // covers them. The window opens before it closes also for an expired one, so that
+        // it is refused for being over and not for being malformed.
+        let assertion = response.assertion.as_mut().expect("template assertion");
+        let conditions = assertion.conditions.as_mut().expect("template conditions");
+        conditions.not_before = Some(
+            Timestamp::now().min(opts.conditions_not_on_or_after) - SignedDuration::from_mins(5),
+        );
+        conditions.not_on_or_after = Some(opts.conditions_not_on_or_after);
+        let subject = assertion.subject.as_mut().expect("template subject");
+        subject.name_id.as_mut().expect("template NameID").value = opts.name_id;
+        for confirmation in &mut subject.subject_confirmations {
+            confirmation
+                .subject_confirmation_data
                 .as_mut()
-                .and_then(|s| s.subject_confirmations.as_mut())
-            {
-                for confirmation in confirmations {
-                    if let Some(data) = confirmation.subject_confirmation_data.as_mut() {
-                        data.not_before = Some(not_before);
-                        data.not_on_or_after = Some(opts.subject_not_on_or_after);
-                    }
-                }
-            }
+                .expect("template confirmation data")
+                .not_on_or_after = Some(opts.subject_not_on_or_after);
         }
 
         if !opts.sign {
-            // Genuinely unsigned: drop the signature template entirely.
+            // Genuinely unsigned: drop the signature templates entirely.
+            assertion.signature = None;
             response.signature = None;
         }
 
-        let unsigned_xml = response.to_string().expect("failed to serialize Response");
+        let unsigned_xml = response.to_xml().expect("failed to serialize Response");
         let response_xml = if opts.sign {
-            Crypto::sign_xml(
-                unsigned_xml.as_str(),
-                idp.export_private_key_der()
-                    .expect("failed to export IdP key")
-                    .as_slice(),
+            sign_xml(
+                &unsigned_xml,
+                opts.signer.private_key(),
+                &SignaturePolicy::default(),
             )
             .expect("failed to sign Response")
         } else {
             unsigned_xml
         };
 
-        let cert_b64 = general_purpose::STANDARD.encode(cert.der_data());
+        let cert_b64 = IDP_CREDENTIALS.certificate().to_base64();
         let idp_metadata_xml = format!(
             r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{IDP_ENTITY_ID}">
   <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
@@ -1142,7 +1235,7 @@ mod saml_verification_tests {
     //     expiry match what was minted.
     #[tokio::test]
     async fn valid_signed_response_is_accepted() {
-        let expiry = Utc::now() + Duration::hours(2);
+        let expiry = Timestamp::now() + SignedDuration::from_hours(2);
         let fixture = mint(MintOptions {
             conditions_not_on_or_after: expiry,
             ..Default::default()
@@ -1163,7 +1256,7 @@ mod saml_verification_tests {
         );
         // The real NotOnOrAfter from the assertion is returned (not now()+1h).
         let returned = assertion.not_on_or_after.expect("expiry should be present");
-        assert!((returned.unix_timestamp() - expiry.timestamp()).abs() < 2);
+        assert!((returned.unix_timestamp() - expiry.as_second()).abs() < 2);
         assert!(returned.offset().is_utc());
     }
 
@@ -1208,7 +1301,7 @@ mod saml_verification_tests {
     // (d) A response whose NotOnOrAfter has already passed is rejected.
     #[tokio::test]
     async fn expired_response_is_rejected() {
-        let past = Utc::now() - Duration::hours(1);
+        let past = Timestamp::now() - SignedDuration::from_hours(1);
         let fixture = mint(MintOptions {
             conditions_not_on_or_after: past,
             subject_not_on_or_after: past,
@@ -1218,6 +1311,7 @@ mod saml_verification_tests {
             .await
             .expect_err("expired response must be rejected");
         assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
+        assert!(err.to_string().contains("expired"), "got {err}");
     }
 
     // (e1) A response addressed to the wrong audience is rejected.
@@ -1299,7 +1393,10 @@ mod saml_verification_tests {
     // Unsolicited responses are refused unless the deployment opted in.
     #[tokio::test]
     async fn unsolicited_response_is_rejected_by_default() {
-        let fixture = mint(MintOptions::default());
+        let fixture = mint(MintOptions {
+            in_response_to: None,
+            ..Default::default()
+        });
         let provider = provider_from(&fixture.idp_metadata_xml, false);
         assert!(!provider.config.allow_idp_initiated);
 
@@ -1308,12 +1405,16 @@ mod saml_verification_tests {
             .await
             .expect_err("IdP-initiated SSO must be opt-in");
         assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
+
+        // Nor does it pass for the answer to a login this SP started.
+        let err = provider
+            .validate_response(&fixture.response_b64, REQUEST_ID, None, None)
+            .await
+            .expect_err("a response without InResponseTo must not complete a started login");
+        assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
     }
 
-    // ...and accepted once it is, so the opt-in is a real switch.
-    #[tokio::test]
-    async fn unsolicited_response_is_accepted_when_opted_in() {
-        let fixture = mint(MintOptions::default());
+    fn idp_initiated_provider(fixture: &Fixture) -> SamlServiceProvider {
         let config = SamlConfig::new(
             SP_ENTITY_ID.to_string(),
             ACS_URL.to_string(),
@@ -1321,13 +1422,175 @@ mod saml_verification_tests {
         )
         .allow_idp_initiated(true)
         .with_required_attributes(vec!["email".to_string()]);
-        let provider =
-            SamlServiceProvider::new("test-idp".to_string(), config).expect("provider build");
+        SamlServiceProvider::new("test-idp".to_string(), config).expect("provider build")
+    }
 
-        provider
+    // ...and accepted once it is, so the opt-in is a real switch.
+    #[tokio::test]
+    async fn unsolicited_response_is_accepted_when_opted_in() {
+        let fixture = mint(MintOptions {
+            in_response_to: None,
+            ..Default::default()
+        });
+
+        idp_initiated_provider(&fixture)
             .validate_unsolicited_response(&fixture.response_b64)
             .await
             .expect("opted-in IdP-initiated SSO must be accepted");
+    }
+
+    // Opting in to unsolicited responses must not switch the correlation off: a response
+    // that names an AuthnRequest is still only good for that one.
+    #[tokio::test]
+    async fn idp_initiated_opt_in_keeps_request_correlation() {
+        let fixture = mint(MintOptions::default());
+        let provider = idp_initiated_provider(&fixture);
+
+        let err = provider
+            .validate_unsolicited_response(&fixture.response_b64)
+            .await
+            .expect_err("a response that answers a request is not unsolicited");
+        assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
+
+        let err = provider
+            .validate_response(&fixture.response_b64, "_some_other_request", None, None)
+            .await
+            .expect_err("InResponseTo must be correlated with the issued AuthnRequest");
+        assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
+
+        provider
+            .validate_response(&fixture.response_b64, REQUEST_ID, None, None)
+            .await
+            .expect("the answer to the issued AuthnRequest is accepted");
+    }
+
+    // Many IdPs sign the assertion and not the response around it.
+    #[tokio::test]
+    async fn signed_assertion_in_unsigned_response_is_accepted() {
+        let fixture = mint(MintOptions {
+            signing: ResponseSigning::Assertion,
+            ..Default::default()
+        });
+        let assertion = validate(&fixture, false)
+            .await
+            .expect("a signed assertion must be accepted");
+        assert_eq!(assertion.name_id, NAME_ID);
+    }
+
+    // A valid signature by a key the IdP metadata does not name is worth nothing.
+    #[tokio::test]
+    async fn response_signed_by_another_key_is_rejected() {
+        let fixture = mint(MintOptions {
+            signer: new_idp_credentials(),
+            ..Default::default()
+        });
+        let err = validate(&fixture, false)
+            .await
+            .expect_err("a foreign signature must be rejected");
+        assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
+    }
+
+    // An assertion must be presented soon after it was issued, even within its own
+    // validity window.
+    #[tokio::test]
+    async fn stale_assertion_is_rejected() {
+        let fixture = mint(MintOptions {
+            age: SignedDuration::from_secs(120),
+            ..Default::default()
+        });
+        let err = validate(&fixture, false)
+            .await
+            .expect_err("a two-minute-old assertion must be rejected");
+        assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
+        assert!(err.to_string().contains("too old"), "got {err}");
+    }
+
+    // A blank NameID identifies nobody and must not become a user key.
+    #[tokio::test]
+    async fn blank_name_id_is_rejected() {
+        let fixture = mint(MintOptions {
+            name_id: " ".to_string(),
+            ..Default::default()
+        });
+        let err = validate(&fixture, false)
+            .await
+            .expect_err("a blank NameID must be rejected");
+        assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
+        assert!(err.to_string().contains("NameID"), "got {err}");
+    }
+
+    // `allow_unsigned_assertions` drops the signature check and nothing else.
+    #[tokio::test]
+    async fn unsigned_response_is_accepted_only_when_allowed_and_otherwise_valid() {
+        let unsigned = || MintOptions {
+            sign: false,
+            ..Default::default()
+        };
+
+        let assertion = validate(&mint(unsigned()), true)
+            .await
+            .expect("an unsigned response must be accepted when allowed");
+        assert_eq!(assertion.name_id, NAME_ID);
+        assert_eq!(
+            assertion.attributes.get("role"),
+            Some(&vec!["admin".to_string()])
+        );
+
+        let past = Timestamp::now() - SignedDuration::from_hours(1);
+        let other = "https://attacker.example.test/metadata".to_string();
+        for (what, opts) in [
+            (
+                "expired",
+                MintOptions {
+                    conditions_not_on_or_after: past,
+                    subject_not_on_or_after: past,
+                    ..unsigned()
+                },
+            ),
+            (
+                "stale",
+                MintOptions {
+                    age: SignedDuration::from_secs(120),
+                    ..unsigned()
+                },
+            ),
+            (
+                "wrong audience",
+                MintOptions {
+                    audience: other.clone(),
+                    ..unsigned()
+                },
+            ),
+            (
+                "wrong issuer",
+                MintOptions {
+                    issuer: other,
+                    ..unsigned()
+                },
+            ),
+            (
+                "wrong request",
+                MintOptions {
+                    in_response_to: Some("_some_other_request".to_string()),
+                    ..unsigned()
+                },
+            ),
+            (
+                "unsolicited",
+                MintOptions {
+                    in_response_to: None,
+                    ..unsigned()
+                },
+            ),
+        ] {
+            let err = validate(&mint(opts), true)
+                .await
+                .expect_err("conditions must hold for unsigned responses too");
+            assert!(
+                matches!(err, AuthError::SamlValidation(_)),
+                "{what}: got {err:?}"
+            );
+        }
     }
 
     // RelayState is generated per login; if it is being used it must come back
@@ -1450,7 +1713,9 @@ mod saml_verification_tests {
 mod saml_auth_request_tests {
     use super::*;
     use base64::engine::general_purpose;
-    use samael::idp::{CertificateParams, IdentityProvider, KeyType, Rsa};
+    use samael::{
+        CertificateParams, KeySpec, SignaturePolicy, SigningCredentials, verify_and_extract_signed,
+    };
 
     const SP_ENTITY_ID: &str = "https://sp.example.test/metadata";
     const ACS_URL: &str = "https://sp.example.test/saml/acs";
@@ -1565,46 +1830,92 @@ mod saml_auth_request_tests {
     //     (an enveloped <Signature> is present in the decoded request XML).
     #[test]
     fn auth_request_is_signed_when_sp_keys_configured() {
-        let sp_idp = IdentityProvider::generate_new(KeyType::Rsa(Rsa::Rsa2048))
-            .expect("failed to generate SP key");
-        let cert = sp_idp
-            .create_certificate(&CertificateParams {
-                common_name: SP_ENTITY_ID,
-                issuer_name: SP_ENTITY_ID,
-                days_until_expiration: 3650,
-            })
-            .expect("failed to mint SP certificate");
-        let private_key_der = sp_idp
-            .export_private_key_der()
+        let credentials = SigningCredentials::generate_self_signed(
+            KeySpec::Rsa2048,
+            &CertificateParams::new(SP_ENTITY_ID, 3650),
+        )
+        .expect("failed to mint SP key and certificate");
+        let certificate = credentials.certificate();
+        let cert_pem = der_to_pem(certificate.as_der(), "CERTIFICATE");
+        let pkcs8 = credentials
+            .private_key()
+            .to_pkcs8_der()
             .expect("failed to export SP private key");
+        let pkcs8: &[u8] = pkcs8.as_ref();
 
-        let private_key_pem = der_to_pem(&private_key_der, "RSA PRIVATE KEY");
-        let cert_pem = der_to_pem(cert.der_data(), "CERTIFICATE");
+        for (what, private_key_pem) in [
+            ("PKCS#8", der_to_pem(pkcs8, "PRIVATE KEY")),
+            // An RSA PKCS#8 key is a 26-byte header (at this key size) and the PKCS#1 key.
+            ("PKCS#1", der_to_pem(&pkcs8[26..], "RSA PRIVATE KEY")),
+            // As pasted into an indented configuration file.
+            (
+                "indented",
+                der_to_pem(pkcs8, "PRIVATE KEY").replace('\n', "\n    "),
+            ),
+        ] {
+            let config = SamlConfig::new(
+                SP_ENTITY_ID.to_string(),
+                ACS_URL.to_string(),
+                IdpMetadata::Xml(idp_metadata_xml()),
+            )
+            .with_keys(cert_pem.clone(), private_key_pem);
+            let provider =
+                SamlServiceProvider::new("test-idp".to_string(), config).expect("provider build");
 
+            let auth_request = provider
+                .create_auth_request()
+                .unwrap_or_else(|e| panic!("{what}: signed auth request generation failed: {e}"));
+
+            let decoded = String::from_utf8(
+                general_purpose::STANDARD
+                    .decode(&auth_request.saml_request)
+                    .expect("saml_request should be valid base64"),
+            )
+            .expect("decoded AuthnRequest should be valid UTF-8");
+
+            assert!(
+                decoded.contains("Signature"),
+                "{what}: signed AuthnRequest should contain an enveloped Signature element: {decoded}"
+            );
+            verify_and_extract_signed(
+                &decoded,
+                std::slice::from_ref(certificate),
+                &SignaturePolicy::default(),
+            )
+            .unwrap_or_else(|e| panic!("{what}: the IdP must be able to verify the request: {e}"));
+        }
+    }
+
+    // A certificate for another key would only produce requests the IdP refuses.
+    #[test]
+    fn mismatched_sp_certificate_and_key_are_rejected() {
+        let mint = || {
+            SigningCredentials::generate_self_signed(
+                KeySpec::EcP256,
+                &CertificateParams::new(SP_ENTITY_ID, 3650),
+            )
+            .expect("failed to mint SP key and certificate")
+        };
+        let other_key = mint()
+            .private_key()
+            .to_pkcs8_der()
+            .expect("failed to export SP private key");
         let config = SamlConfig::new(
             SP_ENTITY_ID.to_string(),
             ACS_URL.to_string(),
             IdpMetadata::Xml(idp_metadata_xml()),
         )
-        .with_keys(cert_pem, private_key_pem);
+        .with_keys(
+            der_to_pem(mint().certificate().as_der(), "CERTIFICATE"),
+            der_to_pem(other_key.as_ref(), "PRIVATE KEY"),
+        );
         let provider =
             SamlServiceProvider::new("test-idp".to_string(), config).expect("provider build");
 
-        let auth_request = provider
+        let err = provider
             .create_auth_request()
-            .expect("signed auth request generation should succeed");
-
-        let decoded = String::from_utf8(
-            general_purpose::STANDARD
-                .decode(&auth_request.saml_request)
-                .expect("saml_request should be valid base64"),
-        )
-        .expect("decoded AuthnRequest should be valid UTF-8");
-
-        assert!(
-            decoded.contains("Signature"),
-            "signed AuthnRequest should contain an enveloped Signature element: {decoded}"
-        );
+            .expect_err("a certificate for another key must be rejected");
+        assert!(matches!(err, AuthError::SamlValidation(_)), "got {err:?}");
     }
 
     // (e) Without SP credentials configured, the request is produced unsigned (no dead
