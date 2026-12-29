@@ -1016,7 +1016,7 @@ pub(crate) mod tests {
                 jsonwebtoken::encode(
                     &header,
                     &id_claims(iss, "n-1"),
-                    &EncodingKey::from_secret(jwks_json("k1").as_bytes()),
+                    &EncodingKey::from_secret(jwks_json("k1").as_bytes()).unwrap(),
                 )
                 .unwrap()
             },
